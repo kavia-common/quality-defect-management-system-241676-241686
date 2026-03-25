@@ -1,0 +1,214 @@
+import React, { useMemo, useState } from "react";
+import { Modal } from "../components/Modal";
+import { seedDefects, severityOptions, statusOptions } from "../utils/demoData";
+
+function newDefectTemplate() {
+  return {
+    id: `D-${Math.floor(10000 + Math.random() * 89999)}`,
+    title: "",
+    description: "",
+    severity: "MEDIUM",
+    status: "OPEN",
+    area: "",
+    reporter: "",
+    createdAt: new Date().toISOString(),
+  };
+}
+
+// PUBLIC_INTERFACE
+export default function DefectsPage() {
+  /** Defects management page (search/filter + create/edit). */
+  const [items, setItems] = useState(() => seedDefects());
+  const [query, setQuery] = useState("");
+  const [severity, setSeverity] = useState("");
+  const [status, setStatus] = useState("");
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [form, setForm] = useState(newDefectTemplate());
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return items
+      .filter((d) => (severity ? d.severity === severity : true))
+      .filter((d) => (status ? d.status === status : true))
+      .filter((d) => {
+        if (!q) return true;
+        return (
+          d.id.toLowerCase().includes(q) ||
+          d.title.toLowerCase().includes(q) ||
+          (d.area || "").toLowerCase().includes(q) ||
+          (d.reporter || "").toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  }, [items, query, severity, status]);
+
+  const openCreate = () => {
+    setEditing(null);
+    setForm(newDefectTemplate());
+    setModalOpen(true);
+  };
+
+  const openEdit = (d) => {
+    setEditing(d.id);
+    setForm({ ...d });
+    setModalOpen(true);
+  };
+
+  const save = () => {
+    if (!form.title.trim()) {
+      alert("Title is required");
+      return;
+    }
+    setItems((prev) => {
+      if (editing) return prev.map((p) => (p.id === editing ? { ...form } : p));
+      return [{ ...form }, ...prev];
+    });
+    setModalOpen(false);
+  };
+
+  const remove = (id) => {
+    if (!window.confirm("Delete this defect?")) return;
+    setItems((prev) => prev.filter((d) => d.id !== id));
+  };
+
+  return (
+    <div className="container">
+      <div className="page-header">
+        <div>
+          <h1>Defects</h1>
+          <p>Log defects, classify severity, and track status.</p>
+        </div>
+        <div className="toolbar">
+          <button className="btn primary" onClick={openCreate}>New Defect</button>
+        </div>
+      </div>
+
+      <div className="card card-pad">
+        <div className="toolbar">
+          <div className="field" style={{ flex: 1, minWidth: 240 }}>
+            <label>Search</label>
+            <input className="input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by ID, title, area, reporter…" />
+          </div>
+
+          <div className="field">
+            <label>Severity</label>
+            <select value={severity} onChange={(e) => setSeverity(e.target.value)}>
+              <option value="">All</option>
+              {severityOptions.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </div>
+
+          <div className="field">
+            <label>Status</label>
+            <select value={status} onChange={(e) => setStatus(e.target.value)}>
+              <option value="">All</option>
+              {statusOptions.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </div>
+
+          <div className="field" style={{ minWidth: 160 }}>
+            <label>&nbsp;</label>
+            <button className="btn" onClick={() => { setQuery(""); setSeverity(""); setStatus(""); }}>Clear</button>
+          </div>
+        </div>
+
+        <div style={{ marginTop: 10, overflowX: "auto" }}>
+          <table className="table" aria-label="Defects table">
+            <thead>
+              <tr>
+                <th style={{ width: 110 }}>ID</th>
+                <th>Title</th>
+                <th style={{ width: 120 }}>Severity</th>
+                <th style={{ width: 140 }}>Status</th>
+                <th style={{ width: 140 }}>Area</th>
+                <th style={{ width: 150 }}>Reporter</th>
+                <th style={{ width: 150 }}>Created</th>
+                <th style={{ width: 210 }}>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((d) => (
+                <tr key={d.id}>
+                  <td style={{ fontWeight: 800 }}>{d.id}</td>
+                  <td>
+                    <div style={{ fontWeight: 700 }}>{d.title}</div>
+                    <div className="small" style={{ marginTop: 2 }}>{d.description}</div>
+                  </td>
+                  <td><span className={`badge ${d.severity === "CRITICAL" ? "danger" : d.severity === "HIGH" ? "warn" : "primary"}`}>{d.severity}</span></td>
+                  <td><span className="badge">{d.status}</span></td>
+                  <td>{d.area}</td>
+                  <td>{d.reporter}</td>
+                  <td className="small">{new Date(d.createdAt).toLocaleString()}</td>
+                  <td>
+                    <div className="toolbar">
+                      <button className="btn" onClick={() => openEdit(d)}>Edit</button>
+                      <button className="btn danger" onClick={() => remove(d.id)}>Delete</button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="small">No defects match the current filters.</td>
+                </tr>
+              ) : null}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <Modal
+        open={modalOpen}
+        title={editing ? `Edit Defect ${editing}` : "New Defect"}
+        subtitle="Capture defect details. RCA & actions can be linked later."
+        onClose={() => setModalOpen(false)}
+        footer={
+          <>
+            <button className="btn" onClick={() => setModalOpen(false)}>Cancel</button>
+            <button className="btn primary" onClick={save}>Save</button>
+          </>
+        }
+      >
+        <div className="grid cols-2">
+          <div className="field">
+            <label>Title *</label>
+            <input className="input" value={form.title} onChange={(e) => setForm((p) => ({ ...p, title: e.target.value }))} />
+          </div>
+          <div className="field">
+            <label>Area / Process</label>
+            <input className="input" value={form.area} onChange={(e) => setForm((p) => ({ ...p, area: e.target.value }))} placeholder="e.g., Assembly, Finishing" />
+          </div>
+          <div className="field">
+            <label>Severity</label>
+            <select value={form.severity} onChange={(e) => setForm((p) => ({ ...p, severity: e.target.value }))}>
+              {severityOptions.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </div>
+          <div className="field">
+            <label>Status</label>
+            <select value={form.status} onChange={(e) => setForm((p) => ({ ...p, status: e.target.value }))}>
+              {statusOptions.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </div>
+          <div className="field">
+            <label>Reporter</label>
+            <input className="input" value={form.reporter} onChange={(e) => setForm((p) => ({ ...p, reporter: e.target.value }))} />
+          </div>
+          <div className="field">
+            <label>Defect ID</label>
+            <input className="input" value={form.id} onChange={(e) => setForm((p) => ({ ...p, id: e.target.value }))} />
+          </div>
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label>Description</label>
+            <textarea rows={4} value={form.description} onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))} />
+          </div>
+        </div>
+        <div className="small" style={{ marginTop: 10 }}>
+          Backend wiring: will connect to <code>/api/defects</code> once backend endpoints are available in OpenAPI.
+        </div>
+      </Modal>
+    </div>
+  );
+}
