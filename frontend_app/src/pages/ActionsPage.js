@@ -1,51 +1,103 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Modal } from "../components/Modal";
-import { seedActions, seedDefects, statusOptions } from "../utils/demoData";
+import { api } from "../api/client";
+import { useAuth } from "../state/auth";
+
+const statusOptions = ["OPEN", "IN_PROGRESS", "CLOSED"];
+
+const ROLE_MAP = {
+  ADMIN: "ADMIN",
+  QUALITY: "MANAGER",
+  ENGINEER: "USER",
+  VIEWER: "USER",
+};
 
 function template() {
   return {
-    id: `A-${Math.floor(100 + Math.random() * 899)}`,
+    id: "",
+    backendId: null,
     defectId: "",
+    defectBackendId: null,
     title: "",
     owner: "",
     dueDate: new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).toISOString().slice(0, 10),
     status: "OPEN",
+    notes: "",
   };
 }
 
 // PUBLIC_INTERFACE
 export default function ActionsPage() {
-  /** Corrective actions management page. */
-  const defects = useMemo(() => seedDefects(), []);
-  const [items, setItems] = useState(() => seedActions());
+  /** Corrective actions management page using live backend. */
+  const { user } = useAuth();
+  const auth = useMemo(() => ({ user: user?.name || "frontend", role: ROLE_MAP[user?.role] || "USER" }), [user]);
+
+  const [defects, setDefects] = useState([]);
+  const [items, setItems] = useState([]);
+
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("");
-  const [defectId, setDefectId] = useState("");
+  const [defectBackendId, setDefectBackendId] = useState("");
 
   const [modalOpen, setModalOpen] = useState(false);
-  const [editing, setEditing] = useState(null);
+  const [editing, setEditing] = useState(null); // backendId
   const [form, setForm] = useState(template());
+
+  const refresh = async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      const [defectList, actionList] = await Promise.all([
+        api.listDefects({ page: 0, size: 100, auth }),
+        api.listActions({
+          defectBackendId: defectBackendId ? Number(defectBackendId) : undefined,
+          status: status || undefined,
+          page: 0,
+          size: 100,
+          auth,
+        }),
+      ]);
+      setDefects(defectList);
+      setItems(actionList);
+    } catch (e) {
+      setErr(e.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth.user, auth.role]);
+
+  useEffect(() => {
+    const t = setTimeout(() => refresh(), 250);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status, defectBackendId, auth.user, auth.role]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return items
-      .filter((a) => (status ? a.status === status : true))
-      .filter((a) => (defectId ? a.defectId === defectId : true))
       .filter((a) => {
         if (!q) return true;
         return (
-          a.id.toLowerCase().includes(q) ||
+          (a.id || "").toLowerCase().includes(q) ||
           (a.defectId || "").toLowerCase().includes(q) ||
-          a.title.toLowerCase().includes(q) ||
+          (a.title || "").toLowerCase().includes(q) ||
           (a.owner || "").toLowerCase().includes(q)
         );
       })
-      .sort((a, b) => (a.dueDate > b.dueDate ? 1 : -1));
-  }, [items, query, status, defectId]);
+      .sort((a, b) => ((a.dueDate || "") > (b.dueDate || "") ? 1 : -1));
+  }, [items, query]);
 
   const overdueCount = useMemo(() => {
     const today = new Date().toISOString().slice(0, 10);
-    return items.filter((a) => a.status !== "CLOSED" && a.dueDate < today).length;
+    return items.filter((a) => a.status !== "CLOSED" && (a.dueDate || "") < today).length;
   }, [items]);
 
   const openCreate = () => {
@@ -55,32 +107,54 @@ export default function ActionsPage() {
   };
 
   const openEdit = (a) => {
-    setEditing(a.id);
-    setForm({ ...a });
+    setEditing(a.backendId);
+    setForm({ ...template(), ...a });
     setModalOpen(true);
   };
 
-  const save = () => {
+  const save = async () => {
     if (!form.title.trim()) return alert("Title is required");
-    if (!form.defectId) return alert("Defect ID is required");
-    setItems((prev) => {
-      if (editing) return prev.map((p) => (p.id === editing ? { ...form } : p));
-      return [{ ...form }, ...prev];
-    });
-    setModalOpen(false);
+    if (!form.defectBackendId && !form.defectId) return alert("Defect is required");
+
+    try {
+      if (editing) {
+        const updated = await api.updateAction({ backendId: editing, action: form, auth });
+        setItems((prev) => prev.map((p) => (p.backendId === editing ? updated : p)));
+      } else {
+        const created = await api.createAction({ action: form, auth });
+        setItems((prev) => [created, ...prev]);
+      }
+      setModalOpen(false);
+    } catch (e) {
+      alert(`Save failed: ${e.message || String(e)}`);
+    }
   };
 
-  const remove = (id) => {
+  const remove = async (backendId) => {
     if (!window.confirm("Delete this action?")) return;
-    setItems((prev) => prev.filter((a) => a.id !== id));
+    try {
+      await api.deleteAction({ backendId, auth });
+      setItems((prev) => prev.filter((a) => a.backendId !== backendId));
+    } catch (e) {
+      alert(`Delete failed: ${e.message || String(e)}`);
+    }
   };
 
   return (
     <div className="container">
+      {err ? (
+        <div className="alert warn" style={{ marginBottom: 12 }}>
+          Failed to load corrective actions: {err}
+          <div className="small" style={{ marginTop: 6 }}>
+            Backend endpoints require headers <code>X-USER</code> and <code>X-ROLE</code>.
+          </div>
+        </div>
+      ) : null}
+
       <div className="page-header">
         <div>
           <h1>Corrective Actions</h1>
-          <p>Assign responsibilities, due dates, and track completion.</p>
+          <p>Assign owners, due dates, and track completion.</p>
         </div>
         <div className="toolbar">
           <span className={`badge ${overdueCount > 0 ? "danger" : "success"}`}>
@@ -99,9 +173,9 @@ export default function ActionsPage() {
 
           <div className="field">
             <label>Defect</label>
-            <select value={defectId} onChange={(e) => setDefectId(e.target.value)}>
+            <select value={defectBackendId} onChange={(e) => setDefectBackendId(e.target.value)}>
               <option value="">All</option>
-              {defects.map((d) => <option key={d.id} value={d.id}>{d.id}</option>)}
+              {defects.map((d) => <option key={d.backendId} value={d.backendId}>{d.id}</option>)}
             </select>
           </div>
 
@@ -115,7 +189,7 @@ export default function ActionsPage() {
 
           <div className="field" style={{ minWidth: 160 }}>
             <label>&nbsp;</label>
-            <button className="btn" onClick={() => { setQuery(""); setDefectId(""); setStatus(""); }}>Clear</button>
+            <button className="btn" onClick={() => { setQuery(""); setDefectBackendId(""); setStatus(""); }}>Clear</button>
           </div>
         </div>
 
@@ -133,11 +207,13 @@ export default function ActionsPage() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((a) => {
+              {loading ? (
+                <tr><td colSpan={7} className="small">Loading…</td></tr>
+              ) : filtered.map((a) => {
                 const today = new Date().toISOString().slice(0, 10);
-                const isOverdue = a.status !== "CLOSED" && a.dueDate < today;
+                const isOverdue = a.status !== "CLOSED" && (a.dueDate || "") < today;
                 return (
-                  <tr key={a.id}>
+                  <tr key={a.backendId ?? a.id}>
                     <td style={{ fontWeight: 800 }}>{a.id}</td>
                     <td>
                       <div style={{ fontWeight: 700 }}>{a.title}</div>
@@ -150,13 +226,13 @@ export default function ActionsPage() {
                     <td>
                       <div className="toolbar">
                         <button className="btn" onClick={() => openEdit(a)}>Edit</button>
-                        <button className="btn danger" onClick={() => remove(a.id)}>Delete</button>
+                        <button className="btn danger" onClick={() => remove(a.backendId)}>Delete</button>
                       </div>
                     </td>
                   </tr>
                 );
               })}
-              {filtered.length === 0 ? (
+              {!loading && filtered.length === 0 ? (
                 <tr><td colSpan={7} className="small">No actions match the current filters.</td></tr>
               ) : null}
             </tbody>
@@ -166,7 +242,7 @@ export default function ActionsPage() {
 
       <Modal
         open={modalOpen}
-        title={editing ? `Edit Action ${editing}` : "New Corrective Action"}
+        title={editing ? `Edit Action ${form.id}` : "New Corrective Action"}
         subtitle="Tie actions to defects for audit-ready traceability."
         onClose={() => setModalOpen(false)}
         footer={
@@ -179,14 +255,20 @@ export default function ActionsPage() {
         <div className="grid cols-2">
           <div className="field">
             <label>Defect *</label>
-            <select value={form.defectId} onChange={(e) => setForm((p) => ({ ...p, defectId: e.target.value }))}>
+            <select
+              value={form.defectBackendId ?? ""}
+              onChange={(e) => {
+                const v = e.target.value ? Number(e.target.value) : null;
+                setForm((p) => ({ ...p, defectBackendId: v, defectId: v ? `D-${v}` : "" }));
+              }}
+            >
               <option value="">Select…</option>
-              {defects.map((d) => <option key={d.id} value={d.id}>{d.id} — {d.title}</option>)}
+              {defects.map((d) => <option key={d.backendId} value={d.backendId}>{d.id} — {d.title}</option>)}
             </select>
           </div>
           <div className="field">
-            <label>Action ID</label>
-            <input className="input" value={form.id} onChange={(e) => setForm((p) => ({ ...p, id: e.target.value }))} />
+            <label>Action ID (display)</label>
+            <input className="input" value={form.id} onChange={(e) => setForm((p) => ({ ...p, id: e.target.value }))} placeholder="e.g., A-501" />
           </div>
 
           <div className="field" style={{ gridColumn: "1 / -1" }}>
@@ -195,7 +277,7 @@ export default function ActionsPage() {
           </div>
 
           <div className="field">
-            <label>Owner</label>
+            <label>Owner (display)</label>
             <input className="input" value={form.owner} onChange={(e) => setForm((p) => ({ ...p, owner: e.target.value }))} placeholder="e.g., Process Engineer" />
           </div>
 
@@ -210,10 +292,15 @@ export default function ActionsPage() {
               {statusOptions.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
           </div>
+
+          <div className="field" style={{ gridColumn: "1 / -1" }}>
+            <label>Notes</label>
+            <textarea rows={3} value={form.notes} onChange={(e) => setForm((p) => ({ ...p, notes: e.target.value }))} />
+          </div>
         </div>
 
         <div className="small" style={{ marginTop: 10 }}>
-          Backend wiring: will connect to <code>/api/corrective-actions</code> once backend endpoints are available.
+          This page is now wired to backend <code>/api/corrective-actions</code>.
         </div>
       </Modal>
     </div>

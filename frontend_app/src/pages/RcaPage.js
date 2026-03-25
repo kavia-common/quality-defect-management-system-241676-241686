@@ -1,11 +1,21 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Modal } from "../components/Modal";
-import { seedDefects, seedRcas } from "../utils/demoData";
+import { api } from "../api/client";
+import { useAuth } from "../state/auth";
+
+const ROLE_MAP = {
+  ADMIN: "ADMIN",
+  QUALITY: "MANAGER",
+  ENGINEER: "USER",
+  VIEWER: "USER",
+};
 
 function template() {
   return {
-    id: `R-${Math.floor(1000 + Math.random() * 8999)}`,
+    id: "",
+    backendId: null,
     defectId: "",
+    defectBackendId: null,
     why1: "",
     why2: "",
     why3: "",
@@ -17,20 +27,54 @@ function template() {
 
 // PUBLIC_INTERFACE
 export default function RcaPage() {
-  /** Root Cause Analysis page using 5 Whys structure. */
-  const defects = useMemo(() => seedDefects(), []);
-  const [items, setItems] = useState(() => seedRcas());
+  /** Root Cause Analysis page using backend RCA per defect. */
+  const { user } = useAuth();
+  const auth = useMemo(() => ({ user: user?.name || "frontend", role: ROLE_MAP[user?.role] || "USER" }), [user]);
+
+  const [defects, setDefects] = useState([]);
+  const [items, setItems] = useState([]); // local view of RCAs for loaded defects
   const [query, setQuery] = useState("");
+
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+
   const [modalOpen, setModalOpen] = useState(false);
-  const [editing, setEditing] = useState(null);
+  const [editingDefectBackendId, setEditingDefectBackendId] = useState(null);
   const [form, setForm] = useState(template());
+
+  const refreshDefects = async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      const list = await api.listDefects({ page: 0, size: 50, auth });
+      setDefects(list);
+      // Load RCAs best-effort for those defects (RCA may not exist -> 404)
+      const results = await Promise.all(
+        list.map((d) =>
+          api.getRcaByDefect({ defectBackendId: d.backendId, auth })
+            .then((r) => ({ ok: true, r }))
+            .catch(() => ({ ok: false }))
+        )
+      );
+      setItems(results.filter((x) => x.ok).map((x) => x.r));
+    } catch (e) {
+      setErr(e.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    refreshDefects();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth.user, auth.role]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
+    if (!q) return items;
     return items.filter((r) => {
-      if (!q) return true;
       return (
-        r.id.toLowerCase().includes(q) ||
+        (r.id || "").toLowerCase().includes(q) ||
         (r.defectId || "").toLowerCase().includes(q) ||
         (r.rootCause || "").toLowerCase().includes(q)
       );
@@ -38,44 +82,70 @@ export default function RcaPage() {
   }, [items, query]);
 
   const openCreate = () => {
-    setEditing(null);
+    setEditingDefectBackendId(null);
     setForm(template());
     setModalOpen(true);
   };
 
   const openEdit = (r) => {
-    setEditing(r.id);
-    setForm({ ...r });
+    setEditingDefectBackendId(r.defectBackendId);
+    setForm({ ...template(), ...r });
     setModalOpen(true);
   };
 
-  const save = () => {
-    if (!form.defectId) {
+  const save = async () => {
+    const defectBackendId =
+      form.defectBackendId ??
+      (typeof form.defectId === "string" && form.defectId.startsWith("D-") ? Number(form.defectId.slice(2)) : null);
+
+    if (!defectBackendId) {
       alert("Defect ID is required to link RCA.");
       return;
     }
-    setItems((prev) => {
-      if (editing) return prev.map((p) => (p.id === editing ? { ...form } : p));
-      return [{ ...form }, ...prev];
-    });
-    setModalOpen(false);
+
+    try {
+      const saved = await api.upsertRcaByDefect({ defectBackendId, rca: { ...form, defectBackendId }, auth });
+      setItems((prev) => {
+        const idx = prev.findIndex((p) => p.defectBackendId === defectBackendId);
+        if (idx >= 0) return prev.map((p) => (p.defectBackendId === defectBackendId ? saved : p));
+        return [saved, ...prev];
+      });
+      setModalOpen(false);
+    } catch (e) {
+      alert(`Save failed: ${e.message || String(e)}`);
+    }
   };
 
-  const remove = (id) => {
+  const remove = async (defectBackendId) => {
     if (!window.confirm("Delete this RCA?")) return;
-    setItems((prev) => prev.filter((r) => r.id !== id));
+    try {
+      await api.deleteRcaByDefect({ defectBackendId, auth });
+      setItems((prev) => prev.filter((r) => r.defectBackendId !== defectBackendId));
+    } catch (e) {
+      alert(`Delete failed: ${e.message || String(e)}`);
+    }
   };
 
-  const defectTitle = (id) => defects.find((d) => d.id === id)?.title || "Unknown defect";
+  const defectTitle = (defectBackendId) => defects.find((d) => d.backendId === defectBackendId)?.title || "Unknown defect";
 
   return (
     <div className="container">
+      {err ? (
+        <div className="alert warn" style={{ marginBottom: 12 }}>
+          Failed to load RCA data: {err}
+          <div className="small" style={{ marginTop: 6 }}>
+            Backend endpoints require headers <code>X-USER</code> and <code>X-ROLE</code>.
+          </div>
+        </div>
+      ) : null}
+
       <div className="page-header">
         <div>
           <h1>RCA (5 Whys)</h1>
           <p>Document root cause consistently and link to a defect.</p>
         </div>
         <div className="toolbar">
+          <button className="btn" onClick={refreshDefects}>Refresh</button>
           <button className="btn primary" onClick={openCreate}>New RCA</button>
         </div>
       </div>
@@ -84,7 +154,7 @@ export default function RcaPage() {
         <div className="toolbar">
           <div className="field" style={{ flex: 1, minWidth: 240 }}>
             <label>Search</label>
-            <input className="input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by RCA ID, defect ID, root cause…" />
+            <input className="input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by defect ID, root cause…" />
           </div>
           <div className="field" style={{ minWidth: 160 }}>
             <label>&nbsp;</label>
@@ -103,23 +173,25 @@ export default function RcaPage() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((r) => (
-                <tr key={r.id}>
+              {loading ? (
+                <tr><td colSpan={4} className="small">Loading…</td></tr>
+              ) : filtered.map((r) => (
+                <tr key={r.defectBackendId ?? r.backendId ?? r.id}>
                   <td style={{ fontWeight: 800 }}>{r.id}</td>
                   <td>
                     <div style={{ fontWeight: 800 }}>{r.defectId}</div>
-                    <div className="small">{defectTitle(r.defectId)}</div>
+                    <div className="small">{defectTitle(r.defectBackendId)}</div>
                   </td>
                   <td>{r.rootCause}</td>
                   <td>
                     <div className="toolbar">
                       <button className="btn" onClick={() => openEdit(r)}>Edit</button>
-                      <button className="btn danger" onClick={() => remove(r.id)}>Delete</button>
+                      <button className="btn danger" onClick={() => remove(r.defectBackendId)}>Delete</button>
                     </div>
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 ? (
+              {!loading && filtered.length === 0 ? (
                 <tr><td colSpan={4} className="small">No RCA records found.</td></tr>
               ) : null}
             </tbody>
@@ -129,7 +201,7 @@ export default function RcaPage() {
 
       <Modal
         open={modalOpen}
-        title={editing ? `Edit RCA ${editing}` : "New RCA"}
+        title={editingDefectBackendId ? `Edit RCA for D-${editingDefectBackendId}` : "New RCA"}
         subtitle="Use the 5 Whys to converge on a single actionable root cause."
         onClose={() => setModalOpen(false)}
         footer={
@@ -141,15 +213,21 @@ export default function RcaPage() {
       >
         <div className="grid cols-2">
           <div className="field">
-            <label>Defect ID *</label>
-            <select value={form.defectId} onChange={(e) => setForm((p) => ({ ...p, defectId: e.target.value }))}>
+            <label>Defect *</label>
+            <select
+              value={form.defectBackendId ?? ""}
+              onChange={(e) => {
+                const v = e.target.value ? Number(e.target.value) : null;
+                setForm((p) => ({ ...p, defectBackendId: v, defectId: v ? `D-${v}` : "" }));
+              }}
+            >
               <option value="">Select…</option>
-              {defects.map((d) => <option key={d.id} value={d.id}>{d.id} — {d.title}</option>)}
+              {defects.map((d) => <option key={d.backendId} value={d.backendId}>{d.id} — {d.title}</option>)}
             </select>
           </div>
           <div className="field">
-            <label>RCA ID</label>
-            <input className="input" value={form.id} onChange={(e) => setForm((p) => ({ ...p, id: e.target.value }))} />
+            <label>RCA ID (display)</label>
+            <input className="input" value={form.id} onChange={(e) => setForm((p) => ({ ...p, id: e.target.value }))} placeholder="e.g., R-9001" />
           </div>
 
           <div className="field" style={{ gridColumn: "1 / -1" }}>
@@ -178,7 +256,7 @@ export default function RcaPage() {
           </div>
         </div>
         <div className="small" style={{ marginTop: 10 }}>
-          Backend wiring: will connect to <code>/api/rca</code> once backend endpoints are available.
+          This page is now wired to backend <code>/api/rca/defect/&lt;defectId&gt;</code>.
         </div>
       </Modal>
     </div>

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
-import { seedActions, seedDefects } from "../utils/demoData";
+import { useAuth } from "../state/auth";
 
 function countBy(items, key) {
   return items.reduce((acc, it) => {
@@ -40,34 +40,69 @@ function BarRow({ label, value, max, tone }) {
   );
 }
 
+const ROLE_MAP = {
+  ADMIN: "ADMIN",
+  QUALITY: "MANAGER",
+  ENGINEER: "USER",
+  VIEWER: "USER",
+};
+
 // PUBLIC_INTERFACE
 export default function DashboardPage() {
-  /** Dashboard overview with metrics and backend status (health/info). */
+  /** Dashboard overview with metrics and backend status. Uses live backend data. */
+  const { user } = useAuth();
+  const auth = useMemo(() => ({ user: user?.name || "frontend", role: ROLE_MAP[user?.role] || "USER" }), [user]);
+
   const [health, setHealth] = useState(null);
   const [info, setInfo] = useState(null);
+  const [dash, setDash] = useState(null);
 
-  // Demo data for now (backend spec currently only exposes /health and /api/info)
-  const defects = useMemo(() => seedDefects(), []);
-  const actions = useMemo(() => seedActions(), []);
+  const [defects, setDefects] = useState([]);
+  const [loadErr, setLoadErr] = useState("");
 
   const bySeverity = useMemo(() => countBy(defects, "severity"), [defects]);
   const byStatus = useMemo(() => countBy(defects, "status"), [defects]);
 
-  const overdue = useMemo(() => {
-    const today = new Date().toISOString().slice(0, 10);
-    return actions.filter((a) => a.status !== "CLOSED" && a.dueDate < today).length;
-  }, [actions]);
-
   useEffect(() => {
     api.health().then(setHealth).catch((e) => setHealth(`ERROR: ${e.message}`));
     api.info().then(setInfo).catch((e) => setInfo(`ERROR: ${e.message}`));
-  }, []);
+
+    let alive = true;
+    setLoadErr("");
+
+    Promise.all([
+      api.dashboard({ auth }),
+      api.listDefects({ page: 0, size: 10, auth }),
+    ])
+      .then(([d, recent]) => {
+        if (!alive) return;
+        setDash(d);
+        setDefects(recent);
+      })
+      .catch((e) => alive && setLoadErr(e.message || String(e)));
+
+    return () => {
+      alive = false;
+    };
+  }, [auth.user, auth.role]);
 
   const maxSeverity = Math.max(1, ...Object.values(bySeverity));
   const maxStatus = Math.max(1, ...Object.values(byStatus));
 
+  const openDefectsCount = dash?.openDefects ?? defects.filter((d) => d.status !== "CLOSED").length;
+  const overdueActionsCount = dash?.overdueActions ?? 0;
+
   return (
     <div className="container">
+      {loadErr ? (
+        <div className="alert warn" style={{ marginBottom: 12 }}>
+          Dashboard data load warning: {loadErr}
+          <div className="small" style={{ marginTop: 6 }}>
+            Note: Backend endpoints (except <code>/health</code>, <code>/api/info</code>) require headers <code>X-USER</code> and <code>X-ROLE</code>.
+          </div>
+        </div>
+      ) : null}
+
       <div className="page-header">
         <div>
           <h1>Dashboard</h1>
@@ -79,15 +114,15 @@ export default function DashboardPage() {
         <div className="card card-pad">
           <div className="card-title"><strong>Open Defects</strong><span className="badge primary">Live</span></div>
           <div style={{ fontSize: 34, fontWeight: 800, letterSpacing: "-0.04em" }}>
-            {defects.filter((d) => d.status !== "CLOSED").length}
+            {openDefectsCount}
           </div>
           <div className="small">Across all areas</div>
         </div>
 
         <div className="card card-pad">
-          <div className="card-title"><strong>Overdue Actions</strong><span className={`badge ${overdue > 0 ? "danger" : "success"}`}>{overdue > 0 ? "Attention" : "OK"}</span></div>
+          <div className="card-title"><strong>Overdue Actions</strong><span className={`badge ${overdueActionsCount > 0 ? "danger" : "success"}`}>{overdueActionsCount > 0 ? "Attention" : "OK"}</span></div>
           <div style={{ fontSize: 34, fontWeight: 800, letterSpacing: "-0.04em" }}>
-            {overdue}
+            {overdueActionsCount}
           </div>
           <div className="small">Due date passed & not closed</div>
         </div>
@@ -108,7 +143,9 @@ export default function DashboardPage() {
             <span className="badge warn">Risk</span>
           </div>
           <div className="grid" style={{ gap: 8 }}>
-            {Object.entries(bySeverity).map(([k, v]) => (
+            {Object.entries(bySeverity).length === 0 ? (
+              <div className="small">No defects loaded yet.</div>
+            ) : Object.entries(bySeverity).map(([k, v]) => (
               <BarRow
                 key={k}
                 label={k}
@@ -126,7 +163,9 @@ export default function DashboardPage() {
             <span className="badge primary">Flow</span>
           </div>
           <div className="grid" style={{ gap: 8 }}>
-            {Object.entries(byStatus).map(([k, v]) => (
+            {Object.entries(byStatus).length === 0 ? (
+              <div className="small">No defects loaded yet.</div>
+            ) : Object.entries(byStatus).map(([k, v]) => (
               <BarRow
                 key={k}
                 label={k}
@@ -140,7 +179,7 @@ export default function DashboardPage() {
       </div>
 
       <div className="card card-pad" style={{ marginTop: 12 }}>
-        <div className="card-title"><strong>Recent Defects</strong><span className="badge">Demo data</span></div>
+        <div className="card-title"><strong>Recent Defects</strong><span className="badge">Live</span></div>
         <table className="table" aria-label="Recent defects table">
           <thead>
             <tr>
@@ -148,13 +187,13 @@ export default function DashboardPage() {
               <th>Title</th>
               <th style={{ width: 120 }}>Severity</th>
               <th style={{ width: 140 }}>Status</th>
-              <th style={{ width: 140 }}>Area</th>
-              <th style={{ width: 140 }}>Created</th>
+              <th style={{ width: 160 }}>Area</th>
+              <th style={{ width: 160 }}>Reported</th>
             </tr>
           </thead>
           <tbody>
             {defects.map((d) => (
-              <tr key={d.id}>
+              <tr key={d.backendId ?? d.id}>
                 <td style={{ fontWeight: 700 }}>{d.id}</td>
                 <td>{d.title}</td>
                 <td><span className={`badge ${d.severity === "CRITICAL" ? "danger" : d.severity === "HIGH" ? "warn" : "primary"}`}>{d.severity}</span></td>
@@ -163,11 +202,11 @@ export default function DashboardPage() {
                 <td className="small">{new Date(d.createdAt).toLocaleDateString()}</td>
               </tr>
             ))}
+            {defects.length === 0 ? (
+              <tr><td colSpan={6} className="small">No defects found.</td></tr>
+            ) : null}
           </tbody>
         </table>
-        <div className="small" style={{ marginTop: 10 }}>
-          Note: Backend currently exposes only <code>/health</code> and <code>/api/info</code>. Defects/actions are demo data until REST endpoints are added.
-        </div>
       </div>
     </div>
   );

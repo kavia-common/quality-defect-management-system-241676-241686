@@ -1,5 +1,13 @@
-import React, { useMemo, useState } from "react";
-import { seedActions, seedDefects, seedRcas } from "../utils/demoData";
+import React, { useEffect, useMemo, useState } from "react";
+import { api } from "../api/client";
+import { useAuth } from "../state/auth";
+
+const ROLE_MAP = {
+  ADMIN: "ADMIN",
+  QUALITY: "MANAGER",
+  ENGINEER: "USER",
+  VIEWER: "USER",
+};
 
 function toCsv(rows, headers) {
   const escape = (v) => `"${String(v ?? "").replaceAll('"', '""')}"`;
@@ -20,42 +28,88 @@ function download(filename, content, type = "text/csv;charset=utf-8") {
   URL.revokeObjectURL(url);
 }
 
+function downloadBlob(filename, blob) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 // PUBLIC_INTERFACE
 export default function ReportsPage() {
-  /** Reports & export page (CSV export in frontend; backend export endpoint can replace later). */
-  const defects = useMemo(() => seedDefects(), []);
-  const actions = useMemo(() => seedActions(), []);
-  const rcas = useMemo(() => seedRcas(), []);
+  /** Reports & export page: backend PDF export + client-side CSV exports. */
+  const { user } = useAuth();
+  const auth = useMemo(() => ({ user: user?.name || "frontend", role: ROLE_MAP[user?.role] || "USER" }), [user]);
 
   const [exportType, setExportType] = useState("defects");
+  const [defects, setDefects] = useState([]);
+  const [actions, setActions] = useState([]);
+  const [dash, setDash] = useState(null);
+  const [err, setErr] = useState("");
 
-  const exportNow = () => {
+  useEffect(() => {
+    let alive = true;
+    setErr("");
+    Promise.all([
+      api.listDefects({ page: 0, size: 500, auth }),
+      api.listActions({ page: 0, size: 500, auth }),
+      api.dashboard({ auth }),
+    ])
+      .then(([d, a, db]) => {
+        if (!alive) return;
+        setDefects(d);
+        setActions(a);
+        setDash(db);
+      })
+      .catch((e) => alive && setErr(e.message || String(e)));
+
+    return () => { alive = false; };
+  }, [auth.user, auth.role]);
+
+  const exportCsv = () => {
     if (exportType === "defects") {
       const headers = ["id", "title", "severity", "status", "area", "reporter", "createdAt", "description"];
       download(`qdms_defects_${new Date().toISOString().slice(0, 10)}.csv`, toCsv(defects, headers));
     } else if (exportType === "actions") {
-      const headers = ["id", "defectId", "title", "owner", "dueDate", "status"];
+      const headers = ["id", "defectId", "title", "owner", "dueDate", "status", "notes"];
       download(`qdms_actions_${new Date().toISOString().slice(0, 10)}.csv`, toCsv(actions, headers));
     } else {
-      const headers = ["id", "defectId", "why1", "why2", "why3", "why4", "why5", "rootCause"];
-      download(`qdms_rca_${new Date().toISOString().slice(0, 10)}.csv`, toCsv(rcas, headers));
+      alert("RCA CSV export is available from the RCA page data load; backend currently exports PDF for defects/actions.");
+    }
+  };
+
+  const exportPdf = async () => {
+    try {
+      // Backend restricts export to MANAGER/ADMIN.
+      const blob = await api.exportPdf({ auth: { user: auth.user, role: auth.role === "ADMIN" ? "ADMIN" : "MANAGER" } });
+      downloadBlob(`quality-defect-report_${new Date().toISOString().slice(0, 10)}.pdf`, blob);
+    } catch (e) {
+      alert(`PDF export failed: ${e.message || String(e)}\n\nRequires X-ROLE MANAGER or ADMIN.`);
     }
   };
 
   return (
     <div className="container">
+      {err ? (
+        <div className="alert warn" style={{ marginBottom: 12 }}>
+          Failed to load report data: {err}
+        </div>
+      ) : null}
+
       <div className="page-header">
         <div>
           <h1>Reports & Export</h1>
-          <p>Generate audit-ready exports (CSV now; PDF/export endpoint can be added later).</p>
+          <p>Generate audit-ready exports (backend PDF) and CSV downloads.</p>
         </div>
       </div>
 
       <div className="grid cols-2">
         <div className="card card-pad">
           <div className="card-title">
-            <strong>Export</strong>
-            <span className="badge primary">CSV</span>
+            <strong>Export (CSV)</strong>
+            <span className="badge primary">Client-side</span>
           </div>
 
           <div className="grid" style={{ gap: 10 }}>
@@ -69,40 +123,44 @@ export default function ReportsPage() {
             </div>
 
             <div className="toolbar">
-              <button className="btn primary" onClick={exportNow}>Download CSV</button>
-              <span className="small">Contains currently-loaded records.</span>
+              <button className="btn primary" onClick={exportCsv}>Download CSV</button>
+              <span className="small">Uses currently loaded records.</span>
             </div>
           </div>
         </div>
 
         <div className="card card-pad">
           <div className="card-title">
-            <strong>Backend Export (planned)</strong>
-            <span className="badge">/api/export</span>
+            <strong>Export (PDF)</strong>
+            <span className="badge">/api/export/pdf</span>
           </div>
           <div className="small">
-            Once backend supports it, this page should call an export endpoint to generate PDF reports for audit readiness.
+            Backend-generated PDF for audit readiness (defects + corrective actions summary).
+          </div>
+          <div className="toolbar" style={{ marginTop: 10 }}>
+            <button className="btn secondary" onClick={exportPdf}>Download PDF</button>
+            <span className="small">Requires MANAGER/ADMIN role.</span>
           </div>
           <div className="small" style={{ marginTop: 10 }}>
-            Environment-based API base URL: <code>REACT_APP_API_BASE_URL</code>
+            API base URL via <code>REACT_APP_API_BASE_URL</code> (optional). In dev, CRA proxy forwards to <code>http://localhost:8080</code>.
           </div>
         </div>
       </div>
 
       <div className="card card-pad" style={{ marginTop: 12 }}>
-        <div className="card-title"><strong>Summary</strong><span className="badge warn">Demo data</span></div>
+        <div className="card-title"><strong>Summary</strong><span className="badge warn">Live</span></div>
         <div className="grid cols-3">
           <div>
-            <div style={{ fontSize: 28, fontWeight: 900, letterSpacing: "-0.04em" }}>{defects.length}</div>
+            <div style={{ fontSize: 28, fontWeight: 900, letterSpacing: "-0.04em" }}>{dash?.totalDefects ?? defects.length}</div>
             <div className="small">Defects</div>
           </div>
           <div>
-            <div style={{ fontSize: 28, fontWeight: 900, letterSpacing: "-0.04em" }}>{rcas.length}</div>
-            <div className="small">RCA records</div>
+            <div style={{ fontSize: 28, fontWeight: 900, letterSpacing: "-0.04em" }}>{dash?.openDefects ?? defects.filter((d) => d.status !== "CLOSED").length}</div>
+            <div className="small">Open defects</div>
           </div>
           <div>
-            <div style={{ fontSize: 28, fontWeight: 900, letterSpacing: "-0.04em" }}>{actions.length}</div>
-            <div className="small">Corrective actions</div>
+            <div style={{ fontSize: 28, fontWeight: 900, letterSpacing: "-0.04em" }}>{dash?.overdueActions ?? 0}</div>
+            <div className="small">Overdue actions</div>
           </div>
         </div>
       </div>

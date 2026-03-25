@@ -1,10 +1,22 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Modal } from "../components/Modal";
-import { seedDefects, severityOptions, statusOptions } from "../utils/demoData";
+import { api } from "../api/client";
+import { useAuth } from "../state/auth";
+
+const severityOptions = ["LOW", "MEDIUM", "HIGH", "CRITICAL"];
+const statusOptions = ["OPEN", "IN_PROGRESS", "CLOSED"];
+
+const ROLE_MAP = {
+  ADMIN: "ADMIN",
+  QUALITY: "MANAGER",
+  ENGINEER: "USER",
+  VIEWER: "USER",
+};
 
 function newDefectTemplate() {
   return {
-    id: `D-${Math.floor(10000 + Math.random() * 89999)}`,
+    id: "",
+    backendId: null,
     title: "",
     description: "",
     severity: "MEDIUM",
@@ -17,32 +29,48 @@ function newDefectTemplate() {
 
 // PUBLIC_INTERFACE
 export default function DefectsPage() {
-  /** Defects management page (search/filter + create/edit). */
-  const [items, setItems] = useState(() => seedDefects());
+  /** Defects management page using live backend. */
+  const { user } = useAuth();
+  const auth = useMemo(() => ({ user: user?.name || "frontend", role: ROLE_MAP[user?.role] || "USER" }), [user]);
+
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+
   const [query, setQuery] = useState("");
   const [severity, setSeverity] = useState("");
   const [status, setStatus] = useState("");
 
   const [modalOpen, setModalOpen] = useState(false);
-  const [editing, setEditing] = useState(null);
+  const [editing, setEditing] = useState(null); // backendId
   const [form, setForm] = useState(newDefectTemplate());
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return items
-      .filter((d) => (severity ? d.severity === severity : true))
-      .filter((d) => (status ? d.status === status : true))
-      .filter((d) => {
-        if (!q) return true;
-        return (
-          d.id.toLowerCase().includes(q) ||
-          d.title.toLowerCase().includes(q) ||
-          (d.area || "").toLowerCase().includes(q) ||
-          (d.reporter || "").toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  }, [items, query, severity, status]);
+  const refresh = async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      const list = await api.listDefects({ severity: severity || undefined, status: status || undefined, q: query || undefined, auth });
+      setItems(list);
+    } catch (e) {
+      setErr(e.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Re-fetch on filter changes (simple + predictable, dataset is small for now)
+  useEffect(() => {
+    const t = setTimeout(() => refresh(), 250);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, severity, status, auth.user, auth.role]);
+
+  const filtered = useMemo(() => items, [items]);
 
   const openCreate = () => {
     setEditing(null);
@@ -51,30 +79,52 @@ export default function DefectsPage() {
   };
 
   const openEdit = (d) => {
-    setEditing(d.id);
+    setEditing(d.backendId);
     setForm({ ...d });
     setModalOpen(true);
   };
 
-  const save = () => {
+  const save = async () => {
     if (!form.title.trim()) {
       alert("Title is required");
       return;
     }
-    setItems((prev) => {
-      if (editing) return prev.map((p) => (p.id === editing ? { ...form } : p));
-      return [{ ...form }, ...prev];
-    });
-    setModalOpen(false);
+
+    try {
+      if (editing) {
+        const updated = await api.updateDefect({ backendId: editing, defect: form, auth });
+        setItems((prev) => prev.map((p) => (p.backendId === editing ? updated : p)));
+      } else {
+        const created = await api.createDefect({ defect: form, auth });
+        setItems((prev) => [created, ...prev]);
+      }
+      setModalOpen(false);
+    } catch (e) {
+      alert(`Save failed: ${e.message || String(e)}`);
+    }
   };
 
-  const remove = (id) => {
+  const remove = async (backendId) => {
     if (!window.confirm("Delete this defect?")) return;
-    setItems((prev) => prev.filter((d) => d.id !== id));
+    try {
+      await api.deleteDefect({ backendId, auth });
+      setItems((prev) => prev.filter((d) => d.backendId !== backendId));
+    } catch (e) {
+      alert(`Delete failed: ${e.message || String(e)}`);
+    }
   };
 
   return (
     <div className="container">
+      {err ? (
+        <div className="alert warn" style={{ marginBottom: 12 }}>
+          Failed to load defects: {err}
+          <div className="small" style={{ marginTop: 6 }}>
+            Backend endpoints require headers <code>X-USER</code> and <code>X-ROLE</code>.
+          </div>
+        </div>
+      ) : null}
+
       <div className="page-header">
         <div>
           <h1>Defects</h1>
@@ -89,7 +139,12 @@ export default function DefectsPage() {
         <div className="toolbar">
           <div className="field" style={{ flex: 1, minWidth: 240 }}>
             <label>Search</label>
-            <input className="input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by ID, title, area, reporter…" />
+            <input
+              className="input"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search by title/description…"
+            />
           </div>
 
           <div className="field">
@@ -122,15 +177,17 @@ export default function DefectsPage() {
                 <th>Title</th>
                 <th style={{ width: 120 }}>Severity</th>
                 <th style={{ width: 140 }}>Status</th>
-                <th style={{ width: 140 }}>Area</th>
-                <th style={{ width: 150 }}>Reporter</th>
-                <th style={{ width: 150 }}>Created</th>
+                <th style={{ width: 170 }}>Area</th>
+                <th style={{ width: 170 }}>Reporter</th>
+                <th style={{ width: 170 }}>Reported</th>
                 <th style={{ width: 210 }}>Actions</th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map((d) => (
-                <tr key={d.id}>
+              {loading ? (
+                <tr><td colSpan={8} className="small">Loading…</td></tr>
+              ) : filtered.map((d) => (
+                <tr key={d.backendId ?? d.id}>
                   <td style={{ fontWeight: 800 }}>{d.id}</td>
                   <td>
                     <div style={{ fontWeight: 700 }}>{d.title}</div>
@@ -144,12 +201,12 @@ export default function DefectsPage() {
                   <td>
                     <div className="toolbar">
                       <button className="btn" onClick={() => openEdit(d)}>Edit</button>
-                      <button className="btn danger" onClick={() => remove(d.id)}>Delete</button>
+                      <button className="btn danger" onClick={() => remove(d.backendId)}>Delete</button>
                     </div>
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 ? (
+              {!loading && filtered.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="small">No defects match the current filters.</td>
                 </tr>
@@ -161,7 +218,7 @@ export default function DefectsPage() {
 
       <Modal
         open={modalOpen}
-        title={editing ? `Edit Defect ${editing}` : "New Defect"}
+        title={editing ? `Edit Defect ${form.id}` : "New Defect"}
         subtitle="Capture defect details. RCA & actions can be linked later."
         onClose={() => setModalOpen(false)}
         footer={
@@ -197,8 +254,8 @@ export default function DefectsPage() {
             <input className="input" value={form.reporter} onChange={(e) => setForm((p) => ({ ...p, reporter: e.target.value }))} />
           </div>
           <div className="field">
-            <label>Defect ID</label>
-            <input className="input" value={form.id} onChange={(e) => setForm((p) => ({ ...p, id: e.target.value }))} />
+            <label>Display ID (optional)</label>
+            <input className="input" value={form.id} onChange={(e) => setForm((p) => ({ ...p, id: e.target.value }))} placeholder="e.g., D-10021" />
           </div>
           <div className="field" style={{ gridColumn: "1 / -1" }}>
             <label>Description</label>
@@ -206,7 +263,7 @@ export default function DefectsPage() {
           </div>
         </div>
         <div className="small" style={{ marginTop: 10 }}>
-          Backend wiring: will connect to <code>/api/defects</code> once backend endpoints are available in OpenAPI.
+          This page is now wired to backend <code>/api/defects</code>.
         </div>
       </Modal>
     </div>
